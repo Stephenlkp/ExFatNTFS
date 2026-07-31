@@ -9,6 +9,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
@@ -50,8 +51,14 @@ fun FileExplorerScreen(
                     )
                 },
                 navigationIcon = {
-                    IconButton(onClick = onMenuClick) {
-                        Icon(Icons.Default.Menu, contentDescription = "Menu")
+                    if (currentDir != null || currentUsbDir != null) {
+                        IconButton(onClick = { viewModel.navigateBack() }) {
+                            Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Back")
+                        }
+                    } else {
+                        IconButton(onClick = onMenuClick) {
+                            Icon(Icons.Default.Menu, contentDescription = "Menu")
+                        }
                     }
                 },
                 actions = {
@@ -94,46 +101,59 @@ fun FileExplorerScreen(
             .fillMaxSize()
             .padding(innerPadding)) {
             
-            if (currentDir == null && currentUsbDir == null) {
-                WarningBanner()
-                
-                LazyColumn(
-                    modifier = Modifier.fillMaxSize(),
-                    contentPadding = PaddingValues(16.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    items(volumes) { volume ->
-                        VolumeCard(
-                            volume = volume,
-                            onOpen = { 
-                                if (volume.uri != null) {
-                                    viewModel.loadDirectory(volume.uri)
-                                } else if (volume.usbDevice != null) {
-                                    viewModel.openUsbVolume(volume)
+            Column(modifier = Modifier.weight(1f)) {
+                if (currentDir == null && currentUsbDir == null) {
+                    WarningBanner()
+                    
+                    LazyColumn(
+                        modifier = Modifier.fillMaxSize(),
+                        contentPadding = PaddingValues(16.dp),
+                        verticalArrangement = Arrangement.spacedBy(16.dp)
+                    ) {
+                        items(volumes) { volume ->
+                            VolumeCard(
+                                volume = volume,
+                                onOpen = { 
+                                    if (volume.uri != null) {
+                                        viewModel.loadDirectory(volume.uri)
+                                    } else if (volume.usbDevice != null) {
+                                        viewModel.openUsbVolume(volume)
+                                    }
+                                },
+                                onUnmount = { viewModel.removeVolume(volume) },
+                                onReset = { 
+                                    if (volume.usbDevice != null) viewModel.openUsbVolume(volume)
                                 }
-                            },
-                            onUnmount = { viewModel.removeVolume(volume) },
-                            onReset = { 
-                                if (volume.usbDevice != null) viewModel.openUsbVolume(volume)
-                            }
-                        )
+                            )
+                        }
                     }
-                }
-            } else {
-                if (isLoading) {
-                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
-                }
+                } else {
+                    if (isLoading) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
 
-                LazyColumn(modifier = Modifier.fillMaxSize()) {
-                    items(files) { file ->
-                        FileItemRow(
-                            file = file, 
-                            onClick = { viewModel.navigateTo(file) },
-                            onDownload = { onSaveAs(file) }
-                        )
+                    LazyColumn(modifier = Modifier.fillMaxSize()) {
+                        items(files) { file ->
+                            FileItemRow(
+                                file = file, 
+                                onClick = { viewModel.navigateTo(file) },
+                                onDownload = { onSaveAs(file) }
+                            )
+                        }
                     }
                 }
             }
+
+            HorizontalDivider(thickness = 0.5.dp, color = Color.LightGray)
+            Text(
+                text = "Version 1.00 | Date: 31 July 2026 | Tropical Garden Software | +60167222208",
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(8.dp),
+                fontSize = 10.sp,
+                color = Color.Gray,
+                textAlign = TextAlign.Center
+            )
         }
     }
 }

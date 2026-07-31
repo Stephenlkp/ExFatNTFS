@@ -93,73 +93,85 @@ class StandaloneSsdDriver(
     }
 
     override fun getLength(): Long {
-        // Kingston XS1000 2TB specific sector count
-        val length = 3907029168L * blockSize.toLong()
+        // Dynamic capacity detection from hardware
+        val length = blockDevice.blocks * blockSize.toLong()
         Log.v(TAG, "getLength() called, returning: $length")
         return length
     }
 
     override fun read(deviceOffset: Long, dest: ByteBuffer) {
+        val maxChunkSize = 65536 // 64KB - Safe limit for Android USB stack stability
         val absoluteByteOffset = deviceOffset + (startSector * blockSize)
-        val lba = absoluteByteOffset / blockSize
-        val offsetInBlock = (absoluteByteOffset % blockSize).toInt()
-        
-        val bytesToRead = dest.remaining()
-        // Round up to nearest block to ensure SSD stability
-        val lastLba = (absoluteByteOffset + bytesToRead + blockSize - 1) / blockSize
-        val numBlocks = (lastLba - lba).toInt()
-        val transferLength = numBlocks * blockSize
-        
-        Log.d(TAG, "SCSI READ: Offset=$deviceOffset, LBA=$lba, Blocks=$numBlocks, Length=$transferLength")
+        var currentAbsoluteOffset = absoluteByteOffset
+        val totalBytesToRead = dest.remaining()
+        var bytesReadSoFar = 0
 
-        val tempBuf = ByteBuffer.allocate(transferLength).order(ByteOrder.LITTLE_ENDIAN)
+        Log.d(TAG, "SCSI READ START: Offset=$deviceOffset, Total=$totalBytesToRead")
 
-        // Raw SCSI READ(16) - Correct command for 2TB+ drives
-        val cbw = ByteBuffer.allocate(31).apply {
-            order(ByteOrder.LITTLE_ENDIAN)
-            putInt(0x43425355) // dCBWSignature
-            putInt(0x01020304) // dCBWTag
-            putInt(transferLength) // dCBWDataTransferLength
-            put(0x80.toByte()) // bmCBWFlags (IN)
-            put(0.toByte()) // bCBWLUN
-            put(16.toByte()) // bCBWCDBLength
+        while (bytesReadSoFar < totalBytesToRead) {
+            val bytesRemaining = totalBytesToRead - bytesReadSoFar
+            val currentChunkSize = minOf(bytesRemaining, maxChunkSize)
             
-            // CDB - READ(16)
-            put(0x88.toByte()) // OpCode
-            put(0.toByte()) // Service Action
-            order(ByteOrder.BIG_ENDIAN)
-            putLong(lba) // 8-byte Logical Block Address (64-bit support!)
-            putInt(numBlocks) // 4-byte Transfer Length
-            put(0.toByte()) // Group
-            put(0.toByte()) // Control
-        }
+            val lba = currentAbsoluteOffset / blockSize
+            val offsetInBlock = (currentAbsoluteOffset % blockSize).toInt()
+            
+            // Round up to nearest block for this chunk
+            val lastLba = (currentAbsoluteOffset + currentChunkSize + blockSize - 1) / blockSize
+            val numBlocks = (lastLba - lba).toInt()
+            val transferLength = numBlocks * blockSize
 
-        synchronized(usbComm) {
-            try {
-                cbw.position(0)
-                usbComm.bulkOutTransfer(cbw)
+            val tempBuf = ByteBuffer.allocate(transferLength).order(ByteOrder.LITTLE_ENDIAN)
+
+            // Raw SCSI READ(16)
+            val cbw = ByteBuffer.allocate(31).apply {
+                order(ByteOrder.LITTLE_ENDIAN)
+                putInt(0x43425355) // dCBWSignature
+                putInt(0x01020304) // dCBWTag
+                putInt(transferLength) // dCBWDataTransferLength
+                put(0x80.toByte()) // bmCBWFlags (IN)
+                put(0.toByte()) // bCBWLUN
+                put(16.toByte()) // bCBWCDBLength
                 
-                tempBuf.position(0)
-                usbComm.bulkInTransfer(tempBuf)
-                
-                val csw = ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
-                usbComm.bulkInTransfer(csw)
-                
-                val status = csw.get(12)
-                if (status != 0.toByte()) {
-                    Log.e(TAG, "Hardware SCSI Error Code: $status at LBA $lba")
-                    throw java.io.IOException("SSD SCSI Error status: $status")
+                // CDB - READ(16)
+                put(0x88.toByte()) // OpCode
+                put(0.toByte()) // Service Action
+                order(ByteOrder.BIG_ENDIAN)
+                putLong(lba)
+                putInt(numBlocks)
+                put(0.toByte()) // Group
+                put(0.toByte()) // Control
+            }
+
+            synchronized(usbComm) {
+                try {
+                    cbw.position(0)
+                    usbComm.bulkOutTransfer(cbw)
+                    
+                    tempBuf.position(0)
+                    usbComm.bulkInTransfer(tempBuf)
+                    
+                    val csw = ByteBuffer.allocate(13).order(ByteOrder.LITTLE_ENDIAN)
+                    usbComm.bulkInTransfer(csw)
+                    
+                    val status = csw.get(12)
+                    if (status != 0.toByte()) {
+                        throw java.io.IOException("SSD SCSI Error status: $status at LBA $lba")
+                    }
+                    
+                    tempBuf.position(offsetInBlock)
+                    val bytesToCopy = minOf(currentChunkSize, tempBuf.remaining())
+                    tempBuf.limit(offsetInBlock + bytesToCopy)
+                    dest.put(tempBuf)
+                    
+                    bytesReadSoFar += bytesToCopy
+                    currentAbsoluteOffset += bytesToCopy
+                } catch (e: Exception) {
+                    Log.e(TAG, "HARDWARE FATAL at LBA $lba: ${e.message}")
+                    throw e
                 }
-                
-                tempBuf.position(offsetInBlock)
-                tempBuf.limit(offsetInBlock + bytesToRead)
-                dest.put(tempBuf)
-                Log.v(TAG, "Read Success: $bytesToRead bytes extracted from LBA $lba")
-            } catch (e: Exception) {
-                Log.e(TAG, "HARDWARE FATAL at LBA $lba: ${e.message}")
-                throw e
             }
         }
+        Log.v(TAG, "Read Success: $totalBytesToRead total bytes read in chunks")
     }
 
     override fun write(deviceOffset: Long, src: ByteBuffer) = throw UnsupportedOperationException()
@@ -167,13 +179,15 @@ class StandaloneSsdDriver(
 }
 
 class JavaFsFileSystem(
-    private val jnodeFs: org.jnode.fs.FileSystem<*>,
+    val jnodeFs: org.jnode.fs.FileSystem<*>,
     private val blockDevice: BlockDeviceDriver
 ) : FileSystem {
     override val rootDirectory: UsbFile
         get() = JavaFsUsbFile(jnodeFs.rootEntry, this, true)
     
-    override val capacity: Long = 3907029168L * blockDevice.blockSize
+    val isNtfs: Boolean = jnodeFs.javaClass.name.contains("ntfs", true)
+    
+    override val capacity: Long = blockDevice.blocks * blockDevice.blockSize
     override val occupiedSpace: Long = 0
     override val freeSpace: Long = 0
     override val chunkSize: Int = blockDevice.blockSize
@@ -187,7 +201,8 @@ class JavaFsFileSystem(
 class JavaFsUsbFile(
     private val entry: FSEntry,
     private val fs: JavaFsFileSystem,
-    override val isRoot: Boolean = false
+    override val isRoot: Boolean = false,
+    override val parent: UsbFile? = null
 ) : UsbFile {
     override var name: String 
         get() = entry.name ?: (if (isRoot) "/" else "unnamed")
@@ -212,7 +227,7 @@ class JavaFsUsbFile(
             while (it.hasNext()) {
                 val child = it.next()
                 if (child.name != "." && child.name != "..") {
-                    list.add(JavaFsUsbFile(child, fs, false))
+                    list.add(JavaFsUsbFile(child, fs, false, this))
                 }
             }
         } catch(e: Exception) { e.printStackTrace() }
@@ -244,5 +259,4 @@ class JavaFsUsbFile(
     override fun write(offset: Long, source: ByteBuffer) = throw UnsupportedOperationException()
     override fun flush() {}
     override fun close() {}
-    override val parent: UsbFile? get() = null
 }

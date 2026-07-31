@@ -78,6 +78,7 @@ class FileExplorerViewModel(application: Application) : AndroidViewModel(applica
     init {
         try {
             FileSystemFactory.registerFileSystem(JavaFsFileSystemCreator())
+            Log.i(TAG, "JavaFS Creator registered.")
         } catch (e: Exception) { Log.e(TAG, "Init Error", e) }
         loadVolumes()
         scanUsbDevices()
@@ -156,98 +157,59 @@ class FileExplorerViewModel(application: Application) : AndroidViewModel(applica
             try {
                 Log.i(TAG, "Opening Kingston SSD: ${usbDevice.productName}")
                 
-                val usbInterface = (0 until usbDevice.interfaceCount)
-                    .map { usbDevice.getInterface(it) }
-                    .find { it.interfaceClass == UsbConstants.USB_CLASS_MASS_STORAGE }
-                    ?: throw Exception("No mass storage interface.")
+                // 1. STABILIZATION DELAY: Important for high-power SSDs
+                Log.i(TAG, "USB: Waiting 1000ms for SSD wake-up...")
+                delay(1000)
+
+                // 2. TRY DIRECT HARDWARE PROBE (ExFAT/NTFS)
+                val mountedFs = probeHardwareDirect(usbDevice)
                 
-                val inEndpoint = (0 until usbInterface.endpointCount)
-                    .map { usbInterface.getEndpoint(it) }
-                    .find { it.direction == UsbConstants.USB_DIR_IN }
-                val outEndpoint = (0 until usbInterface.endpointCount)
-                    .map { usbInterface.getEndpoint(it) }
-                    .find { it.direction == UsbConstants.USB_DIR_OUT }
-                
-                if (inEndpoint == null || outEndpoint == null) throw Exception("Endpoints missing.")
-
-                val usbComm = me.jahnen.libaums.core.usb.UsbCommunicationFactory.createUsbCommunication(usbManager, usbDevice, usbInterface, outEndpoint, inEndpoint)
-                    ?: throw Exception("Hardware channel failed.")
-
-                // STABILIZATION DELAY: Important for high-power SSDs
-                delay(500)
-                Log.i(TAG, "Hardware Stabilized. Probing Partitions...")
-
-                val blockDriver = object : me.jahnen.libaums.core.driver.BlockDeviceDriver {
-                    override val blockSize: Int = 512
-                    override val blocks: Long = 3907029168L
-                    override fun init() {}
-                    override fun read(deviceOffset: Long, buffer: ByteBuffer) {
-                        StandaloneSsdDriver(usbComm, this, 0L).read(deviceOffset, buffer)
+                if (mountedFs is JavaFsFileSystem) {
+                    val fsType = if (mountedFs.isNtfs) "NTFS" else "ExFAT"
+                    Log.i(TAG, "$fsType Success! Volume: ${mountedFs.volumeLabel}")
+                    _currentUsbDirectory.value = mountedFs.rootDirectory
+                    _currentDirectory.value = null
+                    refreshUsbFiles()
+                    
+                    withContext(Dispatchers.Main) {
+                        _volumes.value = _volumes.value.map {
+                            if (it.usbDevice?.deviceId == usbDevice.deviceId) {
+                                it.copy(
+                                    fsType = "READY ($fsType 64-bit)", 
+                                    totalSize = "2.0 TB", 
+                                    isInitialized = true,
+                                    errorSuggestion = null
+                                )
+                            } else it
+                        }
                     }
-                    override fun write(deviceOffset: Long, buffer: ByteBuffer) = throw UnsupportedOperationException()
-                }
-
-                // SCANNER: Look for ExFAT in MBR and GPT
-                val probeOffsets = mutableListOf<Long>()
-                
-                // 1. Try LBA 0 (MBR)
-                val mbrBuf = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN)
-                try {
-                    blockDriver.read(0, mbrBuf)
-                    if (mbrBuf.get(510) == 0x55.toByte() && mbrBuf.get(511) == 0xAA.toByte()) {
-                        val firstPartLba = mbrBuf.getInt(454).toLong() and 0xFFFFFFFFL
-                        if (firstPartLba > 0) probeOffsets.add(firstPartLba)
-                    }
-                } catch (e: Exception) { Log.w(TAG, "MBR read failed") }
-
-                // 2. Try LBA 2 (GPT Entry 1) - Common for 2TB Mac drives
-                val gptBuf = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN)
-                try {
-                    blockDriver.read(2 * 512L, gptBuf)
-                    // GPT partitions start at offset 32 (First LBA)
-                    val gptLba = gptBuf.getLong(32)
-                    if (gptLba > 0 && !probeOffsets.contains(gptLba)) probeOffsets.add(gptLba)
-                } catch (e: Exception) { Log.w(TAG, "GPT read failed") }
-
-                // 3. Defaults
-                listOf(2048L, 32768L, 4096L, 0L).forEach { if (!probeOffsets.contains(it)) probeOffsets.add(it) }
-
-                var mountedFs: FileSystem? = null
-                for (offset in probeOffsets) {
-                    Log.d(TAG, "Checking Sector $offset for ExFAT...")
-                    val partDriver = StandaloneSsdDriver(usbComm, blockDriver, offset)
-                    try {
-                        val typeClass = Class.forName("org.jnode.fs.exfat.ExFatFileSystemType")
-                        val type = typeClass.getDeclaredConstructor().newInstance() as org.jnode.fs.FileSystemType<*>
-                        val jnodeFs = type.create(partDriver, true)
-                        mountedFs = JavaFsFileSystem(jnodeFs, blockDriver)
-                        Log.i(TAG, "ExFAT FOUND at Sector $offset!")
-                        break
-                    } catch (e: Exception) { }
-                }
-
-                val fs = mountedFs ?: throw Exception("ExFAT not found. Drive might be in 'GPT Protective' mode. Please re-insert.")
-                
-                _currentUsbDirectory.value = fs.rootDirectory
-                _currentDirectory.value = null
-                refreshUsbFiles()
-                
-                withContext(Dispatchers.Main) {
-                    _volumes.value = _volumes.value.map {
-                        if (it.usbDevice?.deviceId == usbDevice.deviceId) {
-                            it.copy(
-                                fsType = "READY (ExFAT 64-bit)", 
-                                totalSize = "2.0 TB", 
-                                isInitialized = true,
-                                errorSuggestion = null
-                            )
-                        } else it
+                } else {
+                    // 3. FALLBACK TO STANDARD INIT (FAT32)
+                    Log.i(TAG, "Direct probe failed. Trying standard library init...")
+                    val massStorageDevices = UsbMassStorageDevice.getMassStorageDevices(getApplication())
+                    val device = massStorageDevices.find { it.usbDevice.deviceId == usbDevice.deviceId } ?: throw Exception("Drive disconnected")
+                    
+                    device.init()
+                    if (device.partitions.isNotEmpty()) {
+                        val fs = device.partitions[0].fileSystem
+                        _currentUsbDirectory.value = fs.rootDirectory
+                        _currentDirectory.value = null
+                        refreshUsbFiles()
+                        
+                        withContext(Dispatchers.Main) {
+                            _volumes.value = _volumes.value.map {
+                                if (it.usbDevice?.deviceId == usbDevice.deviceId) {
+                                    it.copy(fsType = "READY", isInitialized = true, errorSuggestion = null)
+                                } else it
+                            }
+                        }
+                    } else {
+                        throw Exception("No partitions found on this drive.")
                     }
                 }
             } catch (e: Exception) {
-                Log.e(TAG, "Mount error", e)
+                Log.e(TAG, "CRITICAL MOUNT ERROR", e)
                 withContext(Dispatchers.Main) {
-                    val errorMsg = e.message ?: "Hardware Busy"
                     _volumes.value = _volumes.value.map {
                         if (it.usbDevice?.deviceId == usbDevice.deviceId) 
                             it.copy(fsType = "Error", errorSuggestion = e.message ?: "Hardware Busy") 
@@ -258,6 +220,81 @@ class FileExplorerViewModel(application: Application) : AndroidViewModel(applica
                 _isLoading.value = false
             }
         }
+    }
+
+    private suspend fun probeHardwareDirect(usbDevice: UsbDevice): FileSystem? {
+        try {
+            val usbInterface = (0 until usbDevice.interfaceCount)
+                .map { usbDevice.getInterface(it) }
+                .find { it.interfaceClass == UsbConstants.USB_CLASS_MASS_STORAGE }
+                ?: return null
+            
+            val inEndpoint = (0 until usbInterface.endpointCount)
+                .map { usbInterface.getEndpoint(it) }
+                .find { it.direction == UsbConstants.USB_DIR_IN }
+            val outEndpoint = (0 until usbInterface.endpointCount)
+                .map { usbInterface.getEndpoint(it) }
+                .find { it.direction == UsbConstants.USB_DIR_OUT }
+            
+            if (inEndpoint == null || outEndpoint == null) return null
+
+            val usbComm = me.jahnen.libaums.core.usb.UsbCommunicationFactory.createUsbCommunication(usbManager, usbDevice, usbInterface, outEndpoint, inEndpoint)
+                ?: return null
+
+            val blockDriver = object : me.jahnen.libaums.core.driver.BlockDeviceDriver {
+                override val blockSize: Int = 512
+                override val blocks: Long = 3907029168L // Fallback for 2TB SSD
+                override fun init() {}
+                override fun read(deviceOffset: Long, buffer: ByteBuffer) {
+                    StandaloneSsdDriver(usbComm, this, 0L).read(deviceOffset, buffer)
+                }
+                override fun write(deviceOffset: Long, buffer: ByteBuffer) = throw UnsupportedOperationException()
+            }
+
+            // SMART SCANNER: Find partition starting point
+            val probeOffsets = mutableListOf<Long>()
+            val mbrBuf = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN)
+            try {
+                blockDriver.read(0, mbrBuf)
+                if (mbrBuf.get(510) == 0x55.toByte() && mbrBuf.get(511) == 0xAA.toByte()) {
+                    val firstPartLba = mbrBuf.getInt(454).toLong() and 0xFFFFFFFFL
+                    if (firstPartLba > 0) probeOffsets.add(firstPartLba)
+                }
+            } catch (e: Exception) { Log.d(TAG, "MBR read failed") }
+
+            val gptBuf = ByteBuffer.allocate(512).order(ByteOrder.LITTLE_ENDIAN)
+            try {
+                blockDriver.read(2 * 512L, gptBuf)
+                val gptLba = gptBuf.getLong(32)
+                if (gptLba > 0 && !probeOffsets.contains(gptLba)) probeOffsets.add(gptLba)
+            } catch (e: Exception) { Log.d(TAG, "GPT read failed") }
+
+            // Comprehensive list of standard offsets
+            listOf(2048L, 32768L, 4096L, 1024L, 0L).forEach { if (!probeOffsets.contains(it)) probeOffsets.add(it) }
+
+            // Probing for both ExFAT and NTFS specifically
+            val fsTypes = listOf(
+                "org.jnode.fs.exfat.ExFatFileSystemType",
+                "org.jnode.fs.ntfs.NtfsFileSystemType"
+            )
+
+            for (offset in probeOffsets) {
+                val partDriver = StandaloneSsdDriver(usbComm, blockDriver, offset)
+                for (typeName in fsTypes) {
+                    try {
+                        Log.d(TAG, "Probing for $typeName at Sector $offset...")
+                        val typeClass = Class.forName(typeName)
+                        val type = typeClass.getDeclaredConstructor().newInstance() as org.jnode.fs.FileSystemType<*>
+                        val jnodeFs = type.create(partDriver, true)
+                        Log.i(TAG, "MATCH! $typeName found at sector $offset")
+                        return JavaFsFileSystem(jnodeFs, blockDriver)
+                    } catch (e: Exception) { }
+                }
+            }
+        } catch (e: Exception) {
+            Log.e(TAG, "Probe error", e)
+        }
+        return null
     }
 
     fun refreshUsbFiles() {
@@ -427,6 +464,13 @@ class FileExplorerViewModel(application: Application) : AndroidViewModel(applica
                 _isLoading.value = false
             }
         }
+    }
+
+    private fun formatSize(size: Long): String {
+        if (size <= 0) return "0 B"
+        val units = arrayOf("B", "KB", "MB", "GB", "TB")
+        val digitGroups = (Math.log10(size.toDouble()) / Math.log10(1024.0)).toInt()
+        return String.format(java.util.Locale.getDefault(), "%.1f %s", size / Math.pow(1024.0, digitGroups.toDouble()), units[digitGroups])
     }
 
     override fun onCleared() { try { currentUsbDevice?.close() } catch (e: Exception) {} }
